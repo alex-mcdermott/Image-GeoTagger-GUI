@@ -161,4 +161,35 @@ public class ExifToolIntegrationTests
         Assert.NotNull(version);
         Assert.Equal((await ExifToolInstaller.GetLatestVersionAsync(http)), version);
     }
+
+    [Fact]
+    public async Task Makes_a_thumbnail_for_a_jpeg_xl_dng()
+    {
+        // JPEG XL DNGs (e.g. Fujifilm X-T5 film scans) have no JPEG preview, only an uncompressed RGB one.
+        string? sample = Environment.GetEnvironmentVariable("GEOTAGGER_SAMPLE_JXL_DNG");
+        if (string.IsNullOrEmpty(sample) || !File.Exists(sample)) Assert.Skip("Set GEOTAGGER_SAMPLE_JXL_DNG to a JPEG XL DNG to run this test.");
+
+        await using var et = await TestExifTool.RequireAsync();
+        using var dir = new TempDir();
+
+        // The embedded preview decodes on its own (no macOS ImageIO fallback needed).
+        string tiff = Path.Combine(dir.Path, "preview.tiff");
+        await et.ExecuteAsync(["-b", "-W!", tiff.Replace('\\', '/'), "-PreviewTIFF", sample!]);
+        using (var preview = Geotagger.Services.TiffPreviewDecoder.Decode(tiff))
+        {
+            Assert.NotNull(preview);
+            Assert.True(Math.Max(preview.Width, preview.Height) >= 320);
+        }
+        File.Delete(tiff);
+
+        var thumbs = new Geotagger.Services.ThumbnailService(() => et, dir.Path);
+        int calls = 0;
+        await thumbs.GenerateAsync([new Geotagger.Services.ThumbnailRequest(new PhotoSource(sample!), 1)], 320,
+            (_, _) => calls++, CancellationToken.None);
+
+        Assert.Equal(1, calls);
+        string cached = Assert.Single(Directory.GetFiles(dir.Path, "*.jpg"));
+        using var bmp = SkiaSharp.SKBitmap.Decode(cached);
+        Assert.Equal(320, Math.Max(bmp.Width, bmp.Height));
+    }
 }

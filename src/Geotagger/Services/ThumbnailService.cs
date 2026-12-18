@@ -12,7 +12,9 @@ public sealed record ThumbnailRequest(PhotoSource Photo, int Orientation);
 
 /// <summary>
 /// Produces small, correctly rotated JPEG previews for photos. Raw files are never decoded: the
-/// camera's embedded preview is pulled out with exiftool and scaled with Skia. Results are cached
+/// camera's embedded preview is pulled out with exiftool and scaled with Skia (uncompressed TIFF previews,
+/// common in JPEG XL DNGs, go through <see cref="TiffPreviewDecoder"/>). On macOS, a raw file with no usable
+/// preview is rendered by ImageIO via sips as a last resort. Results are cached
 /// on disk keyed by path, size and modification time.
 /// </summary>
 public sealed class ThumbnailService
@@ -21,7 +23,7 @@ public sealed class ThumbnailService
     public const int PreviewSize = 1280;
     private const int BatchSize = 8;
 
-    private static readonly string[] PreviewTags = ["PreviewImage", "JpgFromRaw", "ThumbnailImage", "OtherImage"];
+    private static readonly string[] PreviewTags = ["PreviewImage", "JpgFromRaw", "ThumbnailImage", "OtherImage", "PreviewTIFF", "ThumbnailTIFF"];
 
     private readonly Func<ExifToolService?> _exifTool;
     private readonly string _cacheDir;
@@ -150,10 +152,16 @@ public sealed class ThumbnailService
         var candidates = new List<(string Path, int LongEdge)>();
         foreach (var tag in PreviewTags)
         {
-            foreach (var ext in new[] { "jpg", "tif", "png" })
+            foreach (var ext in new[] { "jpg", "tif", "tiff", "png" })
             {
                 string p = Path.Combine(work, prefix + tag + "." + ext);
                 if (!File.Exists(p)) continue;
+                // Skia has no TIFF decoder: convert uncompressed TIFF previews to PNG first.
+                if (ext.StartsWith("tif", StringComparison.Ordinal))
+                {
+                    if (ConvertTiff(p) is not { } png) continue;
+                    p = png;
+                }
                 using var codec = SKCodec.Create(p);
                 if (codec is null) continue;
                 candidates.Add((p, Math.Max(codec.Info.Width, codec.Info.Height)));
@@ -175,9 +183,53 @@ public sealed class ThumbnailService
             if (codec is not null) candidates.Add((frame, Math.Max(codec.Info.Width, codec.Info.Height)));
         }
 
+        // Raw files with no usable preview (some JPEG XL DNGs): let macOS render the raw data itself.
+        if (SupportedFormats.IsRaw(mediaPath) && OperatingSystem.IsMacOS() && candidates.All(c => c.LongEdge < size / 2) &&
+            RenderWithImageIO(mediaPath, Path.Combine(work, prefix + "imageio.jpg"), size) is { } rendered)
+        {
+            using var codec = SKCodec.Create(rendered);
+            if (codec is not null) candidates.Add((rendered, Math.Max(codec.Info.Width, codec.Info.Height)));
+        }
+
         if (candidates.Count == 0) return null;
         var bigEnough = candidates.Where(c => c.LongEdge >= size).OrderBy(c => c.LongEdge).FirstOrDefault();
         return bigEnough.Path ?? candidates.OrderByDescending(c => c.LongEdge).First().Path;
+    }
+
+    /// <summary>Writes a PNG copy of an uncompressed TIFF next to it; null if it couldn't be decoded.</summary>
+    private static string? ConvertTiff(string tiff)
+    {
+        using var bitmap = TiffPreviewDecoder.Decode(tiff);
+        if (bitmap is null) return null;
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        if (data is null) return null;
+        string png = tiff + ".png";
+        using (var fs = File.Create(png)) data.SaveTo(fs);
+        return png;
+    }
+
+    /// <summary>
+    /// Renders a raw file to a JPEG with macOS ImageIO (sips), which decodes JPEG XL DNGs among others. sips leaves
+    /// the pixels unrotated, so the usual EXIF orientation step still applies.
+    /// </summary>
+    private static string? RenderWithImageIO(string raw, string output, int size)
+    {
+        const string sips = "/usr/bin/sips";
+        if (!File.Exists(sips)) return null;
+        try
+        {
+            var psi = new ProcessStartInfo(sips) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
+            foreach (var a in new[] { "-s", "format", "jpeg", "-s", "formatOptions", "90", "-Z", size.ToString(), raw, "--out", output })
+                psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi);
+            if (p is null) return null;
+            p.StandardOutput.ReadToEndAsync();
+            p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(30000)) { try { p.Kill(true); } catch { } return null; }
+            return p.ExitCode == 0 && File.Exists(output) && new FileInfo(output).Length > 0 ? output : null;
+        }
+        catch (Exception) { return null; }
     }
 
     private static readonly Lazy<string?> Ffmpeg = new(FindFfmpeg);
